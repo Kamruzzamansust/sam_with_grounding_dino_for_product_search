@@ -1,0 +1,17 @@
+numpy
+pandas
+Pillow
+faiss-cpu
+huggingface_hub
+torch
+torchvision
+transformers
+python-dotenv
+fastapi
+uvicorn[standard]
+python-multipart
+streamlit
+requests
+langchain-core
+langchain-groq
+pydantic

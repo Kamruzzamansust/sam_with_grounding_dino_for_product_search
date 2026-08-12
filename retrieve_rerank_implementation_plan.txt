@@ -1,0 +1,214 @@
+IMPLEMENTATION PLAN: retrieve-broad + attribute-rerank
+=========================================================
+(Solves the "same watch but in red" problem described in
+composed_image_retrieval_problem.txt, Section 3, without any new training
+data - reuses DINOv3 + FAISS + Grounding DINO + SAM already in the stack.)
+
+
+0. THE IDEA IN ONE SENTENCE
+------------------------------
+Split "find visually similar" and "match the requested color/attribute"
+into two separate scoring signals instead of relying on one DINOv3 vector to
+do both jobs - retrieve a wider pool by shape/style similarity, then re-rank
+that pool by a zero-shot attribute check, then return the final top_k.
+
+
+1. NEW MODULE: src/pipeline/attribute_matcher.py
+---------------------------------------------------
+Purpose: given a PIL image and a short attribute phrase (e.g. "red"),
+return a match score in [0, 1] saying how well the image exhibits that
+attribute. Implemented with a zero-shot CLIP-style classifier - no
+training, no labels needed, works on any image because it's classifying
+pixel content directly, not reading catalog metadata.
+
+Model choice: "openai/clip-vit-base-patch32" via transformers
+(CLIPModel + CLIPProcessor). Lightweight (~150MB), CPU-friendly, already in
+the same HF transformers ecosystem as every other model in this project.
+(Alternative if you want higher accuracy later: "google/siglip-base-patch16-224"
+- same interface shape, drop-in swap.)
+
+    # src/pipeline/attribute_matcher.py
+    import torch
+    from transformers import CLIPModel, CLIPProcessor
+    from . import config
+
+    class AttributeMatcher:
+        def __init__(self, model_id=config.CLIP_MODEL_ID, device=config.DEVICE):
+            self.device = device
+            self.processor = CLIPProcessor.from_pretrained(model_id)
+            self.model = CLIPModel.from_pretrained(model_id).to(device).eval()
+
+        @torch.no_grad()
+        def score(self, image, attribute_value: str, object_label: str) -> float:
+            # Contrastive pair: does the image match the target attribute
+            # more than a neutral/opposite baseline caption?
+            candidates = [
+                f"a {attribute_value} {object_label}",
+                f"a {object_label}",  # neutral baseline (any color)
+            ]
+            inputs = self.processor(
+                text=candidates, images=image, return_tensors="pt", padding=True
+            ).to(self.device)
+            outputs = self.model(**inputs)
+            probs = outputs.logits_per_image.softmax(dim=-1)[0]
+            return float(probs[0])  # P(matches target attribute) vs baseline
+
+        @torch.no_grad()
+        def score_batch(self, images: list, attribute_value: str, object_label: str) -> list[float]:
+            return [self.score(img, attribute_value, object_label) for img in images]
+
+Why the "baseline" caption trick: CLIP's raw similarity to "a red watch" is
+not well-calibrated in isolation (some images score everything ~0.2-0.3).
+Softmaxing against a neutral caption ("a watch") for the SAME image turns it
+into a relative decision - "is this MORE red-watch-like than just
+watch-like" - which is far more stable for ranking purposes.
+
+
+2. SCHEMA CHANGE: src/pipeline/llm_extractor.py
+----------------------------------------------------
+Add an `attributes` field to ProductIntent so the LLM separates "what object
+to detect" from "what property to override relative to the uploaded image":
+
+    class ProductIntent(BaseModel):
+        mentions_product: bool
+        objects: list[str]
+        attributes: dict[str, str] = Field(
+            default_factory=dict,
+            description=(
+                "Visual properties the user wants DIFFERENT from what's shown "
+                "in their uploaded image, e.g. {'color': 'red'}. Only include "
+                "a key when the user explicitly asked for a change (color, "
+                "material, pattern, size). Leave empty if the user just wants "
+                "the same object matched as-is."
+            ),
+        )
+
+Update SYSTEM_PROMPT to add a paragraph explaining `attributes`, with an
+example: input "I want this type of watch but in red color" ->
+objects=["watch"], attributes={"color": "red"}.
+
+NOTE from the earlier Groq/Qwen debugging session: this project's structured
+output already had to switch to `.with_structured_output(ProductIntent,
+method="json_schema")` because this model's default tool-calling mode
+serializes booleans/lists as raw strings. Keep using json_schema mode for
+the updated schema too - a dict field is just as likely to hit the same
+serialization quirk under the default method.
+
+
+3. CONFIG ADDITIONS: src/pipeline/config.py
+------------------------------------------------
+    CLIP_MODEL_ID = "openai/clip-vit-base-patch32"
+    RERANK_POOL_MULTIPLIER = 8   # retrieve top_k * 8 candidates before rerank
+
+
+4. ORCHESTRATOR CHANGES: src/pipeline/orchestrator.py
+----------------------------------------------------------
+(a) load_models(): construct and cache an AttributeMatcher alongside the
+    existing encoder/detector/segmenter, same lazy-singleton pattern.
+
+(b) run_query(): after classify_intent() returns `intent`, also read
+    `intent.attributes`. Two cases:
+
+      - attributes is empty -> behave exactly as today (no rerank stage,
+        cheapest and fastest path, unaffected by this feature).
+
+      - attributes is non-empty -> for each detected object:
+          1. Ask FAISS for a wider pool: top_k * config.RERANK_POOL_MULTIPLIER
+             instead of top_k (reuse search.recommend, just pass the bigger
+             top_k - it already returns a DataFrame, no signature change
+             needed).
+          2. For each candidate row, load its catalog image via
+             config.CATALOG_IMAGES_DIR / row["image"] (already resolvable -
+             the /images/{image_name} endpoint proves this path works).
+          3. attribute_score = attribute_matcher.score(candidate_image,
+             attributes["color"], detection.label)
+          4. combined_score = row["similarity"] * attribute_score
+          5. Sort by combined_score descending, take final top_k, and
+             overwrite the "similarity" column with combined_score so the
+             UI/response still shows one ranking number (or add both columns
+             if you want to show them separately - see Section 6).
+
+    This only touches the per-object results-building loop inside
+    run_query(); the earlier stages (LLM intent, Grounding DINO, SAM) are
+    unchanged and still logged via the existing _log() calls. Add one more
+    _log() line: whenever attributes is non-empty, log
+    f"attribute override requested: {intent.attributes} -> widening pool to "
+    f"{top_k * config.RERANK_POOL_MULTIPLIER} and re-ranking".
+
+(c) Helper function `_rerank_by_attribute(candidates_df, attribute_value,
+    object_label, attribute_matcher, top_k)` is the cleanest way to keep
+    run_query() readable - takes the wide candidate DataFrame + loads each
+    candidate image + scores + resorts + truncates to top_k, returns the
+    same DataFrame shape that recommend() already returns so nothing
+    downstream (backend/main.py, frontend/app.py) needs to change.
+
+
+5. WHAT DOES *NOT* NEED TO CHANGE
+--------------------------------------
+- backend/main.py: no changes. It just forwards orchestrator.run_query()'s
+  return value; the response shape stays {mode, objects: [{label, box,
+  score, cutout_image_base64, results}]}.
+- frontend/app.py: no changes needed for a first version (still renders
+  "results" the same way). Optional nice-to-have later: show the
+  requested attribute in the UI, e.g. st.caption(f"filtering for color:
+  {intent.attributes.get('color')}") - cosmetic only.
+- encoder.py, indexing.py, search.py, detector.py, segmenter.py: unchanged.
+  This design deliberately treats attribute matching as a bolt-on
+  post-processing stage, not a change to how DINOv3/FAISS/SAM work.
+
+
+6. RESPONSE SHAPE - OPTIONAL BUT RECOMMENDED ADDITION
+----------------------------------------------------------
+Right now each result row has: rank, posting_id, image, title, label_group,
+similarity. When a rerank happened, it's useful (for debugging AND for a
+future UI that explains itself) to also return:
+    - visual_similarity: the original DINOv3/FAISS cosine score
+    - attribute_score: the CLIP zero-shot match score
+    - similarity: the combined score used for final ranking
+Add these three columns whenever attributes is non-empty; when it's empty,
+keep just `similarity` as today so the whole-image / no-attribute path's
+response shape is 100% unchanged (avoids breaking anything that already
+consumes the current shape).
+
+
+7. PERFORMANCE NOTES
+------------------------
+- Pool size top_k*8 (e.g. 40 candidates for top_k=5) keeps CLIP calls cheap:
+  40 forward passes on CPU with a ViT-B/32 CLIP is on the order of a few
+  seconds, not the multi-minute model-loading problem seen earlier in this
+  project (that was Hugging Face weight downloads/lock contention, not
+  inference cost).
+- AttributeMatcher.score() currently does one CLIP forward pass per
+  candidate; score_batch() as sketched above is a naive loop for a first
+  version - if this becomes a bottleneck, batch all candidate images into
+  one processor(images=[...]) call instead of N separate calls.
+- Candidate catalog images only need to be loaded from disk when a rerank
+  is actually triggered (attributes non-empty), so the no-attribute path
+  pays zero extra I/O or CLIP cost.
+
+
+8. TESTING PLAN
+--------------------
+1. Unit-test attribute_matcher.score() directly: feed it a known red image
+   and a known green image with attribute_value="red", object_label="watch"
+   - expect score(red_image) > score(green_image).
+2. Integration test on the actual green SKMEI watch photo used as the
+   motivating example: query text "I want this type of watch but in red
+   color" + that image -> confirm intent.attributes == {"color": "red"},
+   confirm the final top_k results are visibly red watches when you open
+   their /images/{image_name} URLs (Shopee catalog does contain multiple
+   watch colors, so real red matches should exist in-catalog).
+3. Regression check: run an existing "shoe like this" query (no color
+   attribute) through the updated code and confirm the response is
+   byte-identical in shape to before this change (attributes stays empty,
+   so the old code path runs untouched).
+
+
+9. FUTURE EXTENSION (not required now)
+-------------------------------------------
+The same _rerank_by_attribute() helper generalizes to any attribute the LLM
+can name in text (material: "leather", pattern: "striped", size: "large") -
+CLIP's zero-shot captions just need `f"a {attribute_value} {object_label}"`
+to be a sensible English phrase for whatever attribute key/value the LLM
+extracts. No architecture change needed to support more attribute types
+later, only prompt-engineering the LLM's `attributes` extraction quality.
