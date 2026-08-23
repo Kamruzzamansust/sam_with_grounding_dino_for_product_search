@@ -27,6 +27,9 @@ GROUNDING_DINO_TEXT_THRESHOLD = 0.25
 
 SAM_MODEL_ID = "facebook/sam-vit-base"
 
+CLIP_MODEL_ID = "openai/clip-vit-base-patch32"
+RERANK_POOL_MULTIPLIER = 8
+
 DEVICE = os.environ.get("DEVICE", "cpu")
 
 TOP_K = 5

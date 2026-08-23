@@ -22,3 +22,9 @@ env/
 
 # os
 .DS_Store
+
+# working-notes text files (design docs, LinkedIn drafts, etc.) - not
+# meant for the repo. requirements.txt is excepted since it's a real
+# dependency manifest the README tells users to install from.
+*.txt
+!requirements.txt

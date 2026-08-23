@@ -14,7 +14,14 @@ SYSTEM_PROMPT = (
     "Set mentions_product=true only if the user named at least one concrete, "
     "detectable object noun (not adjectives, brands, or colors); list those "
     "nouns in `objects`. Set mentions_product=false and leave `objects` empty "
-    "for generic/vague requests that don't name any specific object."
+    "for generic/vague requests that don't name any specific object.\n\n"
+    "Also check whether the user asked for a visual property that should be "
+    "DIFFERENT from what's shown in their uploaded image - a composed/modified "
+    "search like 'this type of watch but in red color'. If so, put it in "
+    "`attributes` as a small dict of property->value, e.g. {{'color': 'red'}}. "
+    "Only include a key when the user explicitly asked for a change (color, "
+    "material, pattern, size). Leave `attributes` empty if the user just wants "
+    "the same object matched as-is with no requested change."
 )
 
 
@@ -25,6 +32,13 @@ class ProductIntent(BaseModel):
     objects: list[str] = Field(
         default_factory=list,
         description="Concrete object/product noun phrases mentioned by the user; empty if mentions_product is false",
+    )
+    attributes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Visual properties the user wants DIFFERENT from what's shown in their "
+            "uploaded image, e.g. {'color': 'red'}. Empty if no change was requested."
+        ),
     )
 
 
